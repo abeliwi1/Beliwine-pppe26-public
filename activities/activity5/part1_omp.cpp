@@ -10,8 +10,7 @@
 #include "common.hpp"
 
 #include <deque>
-
-// TODO 1(a): include <omp.h>
+#include <omp.h>
 
 // The consumer: hash one file. Each call writes only its own Result, so
 // calls for different files share nothing.
@@ -30,9 +29,15 @@ static void producer(const std::string& dir, std::deque<Result>& results) {
         Item* item = new Item(read_file(entry.path()));
         results.emplace_back();
         Result* slot = &results.back();
-        consume(item, slot);  // TODO 1(a): run this call as an OpenMP task
+        // Capture the pointers by value so later iterations cannot overwrite
+        // the item/slot this task is supposed to consume. (so different calls share nothing)
+        #pragma omp task firstprivate(item, slot)
+        consume(item, slot);
     }
-    // TODO 1(a): nothing here, or a taskwait: your choice, but know which you need
+    // Join this producer's consume tasks before it returns. The parallel
+    // region's implicit barrier would also wait, but taskwait makes the join
+    // local: report() must not run until every Result slot is filled.
+    #pragma omp taskwait
 }
 
 int main(int argc, char** argv) {
@@ -44,7 +49,10 @@ int main(int argc, char** argv) {
     std::deque<Result> results;
 
     double t0 = now();
-    // TODO 1(a): one thread runs the producer; the team runs its tasks
+    // One thread walks the tree and creates tasks; the rest of the team
+    // runs those tasks (and the producer thread can too, at taskwait).
+    #pragma omp parallel
+    #pragma omp single
     producer(argv[1], results);
     double t1 = now();
 

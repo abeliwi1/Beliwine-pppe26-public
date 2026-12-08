@@ -14,45 +14,63 @@
 #include "common.hpp"
 
 #include <cstdlib>
-
-// TODO 2(a): include <omp.h>
+#include <omp.h>
+#include <thread>
 
 // A bounded first-in, first-out buffer of files, stored in a circular array:
 // slots[head] is the oldest item, and the next put goes count slots after it.
-//
-// TODO 2(a): make put, take and close safe to call from many threads at
-// once. put must wait while the buffer is full; take must wait while it is
-// empty and not yet closed.
+// put, take and close share lock; waiters drop it, yield, and try again.
 struct CircularBuffer {
-    explicit CircularBuffer(size_t capacity) : slots(capacity) {}
+    explicit CircularBuffer(size_t capacity) : slots(capacity) {
+        omp_init_lock(&lock);
+    }
+    ~CircularBuffer() { omp_destroy_lock(&lock); }
 
-    // Add an item at the tail.
+    // Add an item at the tail. Waits while the buffer is full.
     void put(Item&& item) {
-        if (count == slots.size()) {
-            fprintf(stderr, "buffer full: the serial starter needs -b >= the number of files\n");
-            exit(1);
+        omp_set_lock(&lock);
+        while (count == slots.size()) {
+            omp_unset_lock(&lock);
+            std::this_thread::yield();
+            omp_set_lock(&lock);
         }
         slots[(head + count) % slots.size()] = std::move(item);
         count++;
+        omp_unset_lock(&lock);
     }
 
-    // Remove the item at the head. Returns false when there will never be
-    // another item: the buffer is empty and closed.
+    // Remove the item at the head. Waits while empty and not yet closed.
+    // Returns false when there will never be another item: empty and closed.
     bool take(Item& item) {
-        if (count == 0) return false;
+        omp_set_lock(&lock);
+        while (count == 0 && !closed) {
+            omp_unset_lock(&lock);
+            std::this_thread::yield();
+            omp_set_lock(&lock);
+        }
+        if (count == 0) {
+            omp_unset_lock(&lock);
+            return false;
+        }
         item = std::move(slots[head]);
         head = (head + 1) % slots.size();
         count--;
+        omp_unset_lock(&lock);
         return true;
     }
 
     // No more items will be put. Call it once, after the last producer has
     // finished; consumers then drain what is left and stop.
-    void close() { closed = true; }
+    void close() {
+        omp_set_lock(&lock);
+        closed = true;
+        omp_unset_lock(&lock);
+    }
 
     std::vector<Item> slots;
     size_t head = 0, count = 0;
     bool closed = false;
+    omp_lock_t lock;
 };
 
 // The producer: walk dir recursively and put each file in the buffer.
@@ -88,13 +106,25 @@ int main(int argc, char** argv) {
 
     CircularBuffer buf(capacity);
     std::vector<std::vector<Result>> out(consumers);  // one list per consumer
+    const int nprod = (int)dirs.size();
+    int finished_producers = 0;
 
     double t0 = now();
-    // TODO 2(a): run every producer and every consumer at the same time, each on
-    // its own thread, and close the buffer once every producer has finished
-    for (const auto& d : dirs) producer(d, buf);
-    buf.close();
-    for (int c = 0; c < consumers; c++) consumer(buf, out[c]);
+    omp_set_dynamic(0);
+    omp_set_num_threads(nprod + consumers);
+    #pragma omp parallel
+    {
+        int tid = omp_get_thread_num();
+        if (tid < nprod) {
+            producer(dirs[tid], buf);
+            int done;
+            #pragma omp atomic capture
+            done = ++finished_producers;
+            if (done == nprod) buf.close();
+        } else {
+            consumer(buf, out[tid - nprod]);
+        }
+    }
     double t1 = now();
 
     std::vector<Result> all;

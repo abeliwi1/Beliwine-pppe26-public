@@ -12,11 +12,14 @@
 // thread. Protect it with critical sections so that operations on
 // different shards can run at the same time, and operations on the same
 // shard cannot.
+// Each shard has its own omp_lock_t, so two threads can insert into
+// different shards at once, and two threads on the same shard cannot.
 
 #pragma once
 
 #include "common.hpp"
 
+#include <omp.h>
 #include <unordered_map>
 
 struct DigestHash {
@@ -32,22 +35,36 @@ public:
     // shards: S. expected: about how many distinct digests will be inserted,
     // so each shard can size its table once instead of growing it.
     ShardedIndex(int shards, size_t expected) : shards_(shards) {
-        for (auto& s : shards_) s.map.reserve(expected / shards + 1);
+        for (auto& s : shards_) {
+            omp_init_lock(&s.lock);
+            s.map.reserve(expected / shards + 1);
+        }
     }
+    ~ShardedIndex() {
+        for (auto& s : shards_) omp_destroy_lock(&s.lock);
+    }
+    ShardedIndex(const ShardedIndex&) = delete;
+    ShardedIndex& operator=(const ShardedIndex&) = delete;
 
     // Insert-if-absent. If digest is new, record where it is stored and
     // return true. If it is already present, leave the index unchanged and
     // return false: this upload is a duplicate.
     bool insert(const Digest& digest, uint64_t location) {
         Shard& s = shards_[shard_of(digest)];
-        return s.map.emplace(digest, location).second;
+        omp_set_lock(&s.lock);
+        bool fresh = s.map.emplace(digest, location).second;
+        omp_unset_lock(&s.lock);
+        return fresh;
     }
 
     // Where the copy of digest is stored, or -1 if it has never been seen.
     int64_t find(const Digest& digest) {
         Shard& s = shards_[shard_of(digest)];
+        omp_set_lock(&s.lock);
         auto it = s.map.find(digest);
-        return it == s.map.end() ? -1 : (int64_t)it->second;
+        int64_t loc = it == s.map.end() ? -1 : (int64_t)it->second;
+        omp_unset_lock(&s.lock);
+        return loc;
     }
 
     // Distinct digests in the index. Call it when no thread is inserting.
@@ -60,6 +77,7 @@ public:
 private:
     struct Shard {
         std::unordered_map<Digest, uint64_t, DigestHash> map;
+        omp_lock_t lock;
     };
 
     size_t shard_of(const Digest& digest) const { return digest[0] % shards_.size(); }
